@@ -97,9 +97,11 @@ class _FakeRateLimitError(Exception):
 
 def test_missing_api_key_raises_config_error(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
-    # Clear cached settings so env change is respected.
+    # Clear cached settings and prevent local .env from repopulating the key.
     from src.config import get_settings
+    import src.config as config_module
 
+    monkeypatch.setattr(config_module, "load_dotenv", lambda *args, **kwargs: False)
     get_settings.cache_clear()
     service = GeminiService()
     with pytest.raises(GeminiConfigError):
@@ -509,7 +511,9 @@ def test_generate_whatsapp_digest_handles_empty_input() -> None:
 def test_health_check_missing_key(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     from src.config import get_settings
+    import src.config as config_module
 
+    monkeypatch.setattr(config_module, "load_dotenv", lambda *args, **kwargs: False)
     get_settings.cache_clear()
     service = GeminiService()
     result = service.health_check()

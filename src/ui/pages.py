@@ -253,7 +253,7 @@ def _run_pipeline(files: list[tuple[str, bytes]], *, use_sample: bool = False) -
     skipped = 0
     errors: list[str] = []
     try:
-        progress.write("1) Parsing PDFs…")
+        progress.write("1) Parsing PDFs...")
         parsed_notices = []
         for name, data in files:
             try:
@@ -263,7 +263,12 @@ def _run_pipeline(files: list[tuple[str, bytes]], *, use_sample: bool = False) -
                 # Fallback: try parse_multiple_pdfs for the whole batch once
                 try:
                     batch = parse_multiple_pdfs([(n, d) for n, d in files])
-                    parsed_notices = list(batch or [])
+                    if isinstance(batch, tuple) and len(batch) == 2:
+                        batch_notices, batch_errors = batch
+                        parsed_notices = list(batch_notices or [])
+                        errors.extend([str(e) for e in (batch_errors or [])])
+                    else:
+                        parsed_notices = list(batch or [])
                     break
                 except Exception:
                     raise
