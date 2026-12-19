@@ -329,7 +329,8 @@ def extract_fast_signals(parsed: ParsedNotice) -> dict[str, list[str] | str]:
     text = "\n".join(p.text for p in parsed.pages)
 
     ref_patterns = [
-        r"(?im)\b(?:ref(?:erence)?\.?\s*(?:no\.?|number)?|circular\s*no\.?|notice\s*no\.?)\s*[:\-]?\s*([A-Z0-9][A-Z0-9./\-]{3,})",
+        r"(?im)\b(?:ref(?:erence)?\s*(?:no\.?|number)?|circular\s*no\.?|notice\s*no\.?)\s*[:\-]\s*([A-Z0-9][A-Z0-9./\-]{3,})",
+        r"(?im)\b(?:ref(?:erence)?\s*no\.?)\s*([A-Z0-9][A-Z0-9./\-]{3,})",
     ]
     refs: list[str] = []
     for pat in ref_patterns:
