@@ -2,18 +2,54 @@
 
 from __future__ import annotations
 
-from src.models import ChatResponse, PageChunk
+from typing import TYPE_CHECKING
+
+from src.models import ChatMessage, ChatResponse, PageChunk
+
+if TYPE_CHECKING:
+    from src.gemini_service import GeminiService
 
 
-def answer_question(
+def retrieve_relevant_chunks(
     question: str,
-    chunks: list[PageChunk],
+    pages: list[PageChunk],
     *,
-    model: str,
-    api_key: str,
-) -> ChatResponse:
-    """Answer a user question using only the provided notice chunks.
+    top_k: int = 6,
+) -> list[PageChunk]:
+    """Select the most relevant page chunks for a question.
 
-    The response must be grounded in chunks and include page-number citations.
+    Args:
+        question: User question.
+        pages: Available notice page chunks.
+        top_k: Maximum number of chunks to return.
+
+    Returns:
+        Relevant chunks ordered by relevance.
+    """
+    raise NotImplementedError
+
+
+def answer_grounded_question(
+    question: str,
+    pages: list[PageChunk],
+    gemini: GeminiService,
+    *,
+    chat_history: list[ChatMessage] | None = None,
+    top_k: int = 6,
+) -> ChatResponse:
+    """Answer a question using only provided notice chunks.
+
+    The answer must be grounded in the supplied chunks and include page-number
+    citations. If evidence is insufficient, the response should say so clearly.
+
+    Args:
+        question: User question.
+        pages: Available notice page chunks.
+        gemini: Gemini service used for answer generation.
+        chat_history: Optional prior chat messages for context.
+        top_k: Maximum number of chunks to retrieve.
+
+    Returns:
+        Grounded chat response with citations/confidence/follow-ups.
     """
     raise NotImplementedError
