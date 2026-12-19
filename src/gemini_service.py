@@ -595,6 +595,585 @@ class GeminiService:
         return self._sanitize_extraction(extraction, parsed_notice)
 
     # ------------------------------------------------------------------
+    # Eligibility (hybrid neuro-symbolic)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _norm_text(value: str | None) -> str:
+        return re.sub(r"\s+", " ", str(value or "")).strip()
+
+    @classmethod
+    def _norm_key(cls, value: str | None) -> str:
+        return re.sub(r"[^a-z0-9]+", "", str(value or "").lower())
+
+    @classmethod
+    def _dept_aliases(cls, dept: str) -> set[str]:
+        raw = cls._norm_text(dept)
+        k = cls._norm_key(raw)
+        aliases = {k} if k else set()
+        if not k:
+            return aliases
+
+        # Canonical families
+        if k in {"cse", "computerscience", "computerscienceandengineering", "computerscienceengineering"}:
+            aliases.update({"cse", "computerscience", "computerscienceandengineering", "computerscienceengineering"})
+        if k in {"it", "informationtechnology"}:
+            aliases.update({"it", "informationtechnology"})
+        if k in {"ece", "electronicsandcommunication", "electronicsandcommunicationengineering"}:
+            aliases.update({"ece", "electronicsandcommunication", "electronicsandcommunicationengineering"})
+        if k in {"eee", "electricalandelectronics", "electricalandelectronicsengineering"}:
+            aliases.update({"eee", "electricalandelectronics", "electricalandelectronicsengineering"})
+        if k in {"aids", "aiandds", "aidsaiandds", "artificialintelligenceanddatascience", "artificialintelligenceandds", "aiads"}:
+            aliases.update({
+                "aids", "aiandds", "artificialintelligenceanddatascience", "aiads", "artificialintelligenceanddatasciencedepartment",
+            })
+        if k in {"aiml", "aiandml", "artificialintelligenceandmachinelearning"}:
+            aliases.update({"aiml", "aiandml", "artificialintelligenceandmachinelearning"})
+        if k in {"mech", "mechanical", "mechanicalengineering"}:
+            aliases.update({"mech", "mechanical", "mechanicalengineering"})
+        if k in {"civil", "civilengineering"}:
+            aliases.update({"civil", "civilengineering"})
+        if k in {"all", "alldepartments", "alldept", "allbranches", "any", "everyone"}:
+            aliases.update({"all", "alldepartments", "alldept", "allbranches", "any", "everyone"})
+        return {a for a in aliases if a}
+
+    @classmethod
+    def _departments_match(cls, rule_departments: list[str], student_department: str) -> tuple[bool | None, str]:
+        if not rule_departments:
+            return None, "No department restriction specified"
+        student_aliases = cls._dept_aliases(student_department)
+        if not student_aliases:
+            return None, "Student department not provided; cannot verify department restriction"
+        rule_alias_sets = [cls._dept_aliases(d) for d in rule_departments if cls._norm_text(d)]
+        # If rule explicitly means ALL
+        for raw, aliases in zip(rule_departments, rule_alias_sets):
+            if "all" in aliases or "everyone" in aliases or cls._norm_key(raw) in {"all", "alldepartments", "any"}:
+                return True, f"Department open to all (student: {student_department})"
+        for raw, aliases in zip(rule_departments, rule_alias_sets):
+            if student_aliases & aliases:
+                return True, f"Department matches ({student_department} matches {raw})"
+        return False, f"Department '{student_department}' not in allowed departments: {', '.join(rule_departments)}"
+
+    @staticmethod
+    def _years_match(rule_years: list[int], student_year: int | None) -> tuple[bool | None, str]:
+        if not rule_years:
+            return None, "No year restriction specified"
+        if student_year is None:
+            return None, f"Student year not provided; notice applies to years {rule_years}"
+        if int(student_year) in {int(y) for y in rule_years}:
+            return True, f"Year {student_year} is eligible (allowed: {sorted(set(int(y) for y in rule_years))})"
+        return False, f"Year {student_year} not in allowed years: {sorted(set(int(y) for y in rule_years))}"
+
+    @staticmethod
+    def _cgpa_match(min_cgpa: float | None, student_cgpa: float | None) -> tuple[bool | None, str]:
+        if min_cgpa is None:
+            return None, "No minimum CGPA specified"
+        if student_cgpa is None:
+            return None, f"Student CGPA not provided; minimum required is {min_cgpa:.2f}"
+        if float(student_cgpa) + 1e-9 >= float(min_cgpa):
+            return True, f"CGPA {student_cgpa:.2f} meets minimum {min_cgpa:.2f}"
+        gap = float(min_cgpa) - float(student_cgpa)
+        return False, f"CGPA {student_cgpa:.2f} is below required {min_cgpa:.2f} (-{gap:.2f})"
+
+    @classmethod
+    def _residency_match(cls, residency_filter: str | None, student_residency: str) -> tuple[bool | None, str]:
+        rule = cls._norm_key(residency_filter)
+        student = cls._norm_key(student_residency)
+        if not rule:
+            return None, "No residency restriction specified"
+        if not student:
+            # If rule exists but student didn't specify, can't be sure.
+            return None, f"Student residency not provided; notice requires '{residency_filter}'"
+        hosteller_tokens = {"hosteller", "hostel", "hostelite", "hostelresident"}
+        day_tokens = {"dayscholar", "dayscholer", "daystudent", "nonhosteller", "nonhostel"}
+        both_tokens = {"both", "all", "any", "hostelleranddayscholar", "dayscholarandhosteller"}
+
+        def classify(token: str) -> str:
+            if token in both_tokens:
+                return "both"
+            if token in hosteller_tokens or "hostel" in token:
+                if "day" in token:
+                    return "day"
+                return "hostel"
+            if token in day_tokens or "day" in token:
+                return "day"
+            return "other"
+
+        rule_kind = classify(rule)
+        student_kind = classify(student)
+        if rule_kind == "both":
+            return True, f"Residency rule allows both (student: {student_residency})"
+        if rule_kind == "other":
+            # unknown rule text - let Gemini decide, but don't hard fail
+            return None, f"Residency rule '{residency_filter}' needs semantic review for '{student_residency}'"
+        if student_kind == "other":
+            return None, f"Student residency '{student_residency}' needs confirmation against '{residency_filter}'"
+        if rule_kind == student_kind:
+            label = "Hosteller" if rule_kind == "hostel" else "Day Scholar"
+            return True, f"Residency matches ({label})"
+        return False, f"Residency mismatch: notice is for '{residency_filter}', student is '{student_residency}'"
+
+    def _deterministic_eligibility(self, notice: NoticeExtraction, profile: StudentProfile) -> dict[str, Any]:
+        rule = notice.eligibility or EligibilityRule()
+        checks: list[dict[str, Any]] = []
+        hard_fail = False
+
+        def add(name: str, result: tuple[bool | None, str], hard: bool = True) -> None:
+            nonlocal hard_fail
+            ok, msg = result
+            checks.append({"criterion": name, "ok": ok, "message": msg, "hard": hard})
+            if hard and ok is False:
+                hard_fail = True
+
+        add("department", self._departments_match(rule.departments, profile.department), hard=True)
+        add("year", self._years_match(rule.years, profile.year_of_study), hard=True)
+        add("cgpa", self._cgpa_match(rule.min_cgpa, profile.cgpa), hard=True)
+        add("residency", self._residency_match(rule.residency_filter, profile.residency), hard=True)
+
+        # Extra conditions are semantic; flag for review but do not hard-fail deterministically.
+        extra_conditions = [c for c in (rule.extra_conditions or []) if self._norm_text(c)]
+        if extra_conditions:
+            checks.append({
+                "criterion": "extra_conditions",
+                "ok": None,
+                "message": "Extra conditions require semantic review: " + "; ".join(extra_conditions[:5]),
+                "hard": False,
+            })
+
+        matched = [c["message"] for c in checks if c["ok"] is True]
+        missing = [c["message"] for c in checks if c["ok"] is False]
+        warnings = [c["message"] for c in checks if c["ok"] is None]
+
+        if hard_fail:
+            status = "not_eligible"
+        elif warnings or extra_conditions:
+            status = "unknown" if not matched else "maybe"
+        elif matched:
+            status = "eligible"
+        else:
+            status = "unknown"
+
+        reason_parts: list[str] = []
+        if missing:
+            reason_parts.append("Hard criteria not met: " + " | ".join(missing))
+        if matched:
+            reason_parts.append("Matched: " + " | ".join(matched[:3]))
+        if warnings:
+            reason_parts.append("Needs review: " + " | ".join(warnings[:2]))
+        reason = " ".join(reason_parts).strip() or "Eligibility could not be determined from the available information."
+
+        return {
+            "status": status,
+            "reason": reason,
+            "matched_criteria": matched,
+            "missing_or_warning_criteria": missing + warnings,
+            "hard_fail": hard_fail,
+            "checks": checks,
+        }
+
+    def _gemini_eligibility_audit(
+        self,
+        notices: list[NoticeExtraction],
+        profile: StudentProfile,
+        deterministic: list[dict[str, Any]],
+    ) -> list[dict[str, Any]] | None:
+        """Ask Gemini to refine eligibility with semantic checks. Returns raw dicts or None on failure."""
+        payload = {
+            "profile": profile.model_dump(mode="json"),
+            "notices": [n.model_dump(mode="json") for n in notices],
+            "deterministic_findings": deterministic,
+        }
+
+        system_prompt = (
+            "You are an eligibility auditor for Indian college notices. "
+            "You are given a student profile, notice extractions, and deterministic pre-check findings. "
+            "Return a JSON array of eligibility results, one per notice, in the same order.\n\n"
+            "Rules:\n"
+            "1) STRICTLY RESPECT deterministic hard disqualifications (CGPA shortfall, year mismatch, department mismatch, residency mismatch). "
+            "If deterministic says a hard criterion failed, status MUST be 'not_eligible' unless the notice text explicitly overrides it.\n"
+            "2) Use semantic reasoning for extra_conditions (mutual-exclusivity traps like 'ineligible if availing another waiver/scholarship', "
+            "condonation exceptions, document-readiness caveats).\n"
+            "3) Status must be one of: eligible, not_eligible, maybe, unknown.\n"
+            "4) Provide a clear reason, matched_criteria, and missing_or_warning_criteria.\n"
+            "5) Do not invent student facts. If information is missing, mark as maybe/unknown with an explicit warning.\n"
+            "6) Keep reasons concise and evidence-based."
+        )
+
+        prompt = system_prompt + "\n\nINPUT JSON:\n" + json.dumps(payload, ensure_ascii=False)
+
+        # google-genai accepts a JSON schema dict for structured output.
+        list_schema = {
+            "type": "array",
+            "items": EligibilityMatch.model_json_schema(),
+        }
+
+        config = types.GenerateContentConfig(
+            response_mime_type="application/json",
+            response_schema=list_schema,
+            temperature=0.1,
+        )
+
+        try:
+            response = self._generate_with_retry(
+                operation="evaluate_student_eligibility",
+                contents=prompt,
+                config=config,
+                cache_payload=payload,
+            )
+            raw = self._response_text(response)
+            parsed = json.loads(raw)
+            if isinstance(parsed, list):
+                return parsed
+            # Sometimes models wrap in an object
+            if isinstance(parsed, dict):
+                for key in ("results", "items", "matches", "eligibility"):
+                    if isinstance(parsed.get(key), list):
+                        return parsed[key]
+            return None
+        except GeminiRateLimitError:
+            return None
+        except GeminiAPIError:
+            return None
+        except GeminiConfigError:
+            raise
+        except Exception:
+            return None
+
+    def _merge_eligibility_result(
+        self,
+        notice: NoticeExtraction,
+        det: dict[str, Any],
+        llm: dict[str, Any] | None,
+    ) -> EligibilityMatch:
+        # Start from deterministic
+        status = det["status"]
+        reason = det["reason"]
+        matched = list(det["matched_criteria"])
+        missing = list(det["missing_or_warning_criteria"])
+
+        if llm and isinstance(llm, dict):
+            llm_status = str(llm.get("status") or "").strip().lower()
+            allowed = {"eligible", "not_eligible", "maybe", "unknown"}
+            llm_reason = str(llm.get("reason") or "").strip()
+            llm_matched = [str(x).strip() for x in (llm.get("matched_criteria") or []) if str(x).strip()]
+            llm_missing = [str(x).strip() for x in (llm.get("missing_or_warning_criteria") or []) if str(x).strip()]
+
+            # Respect hard deterministic failures.
+            if det["hard_fail"]:
+                status = "not_eligible"
+                # Merge in any useful semantic warnings from LLM but do not override status.
+                for item in llm_missing:
+                    if item not in missing:
+                        missing.append(item)
+                for item in llm_matched:
+                    # don't promote matched if hard fail; keep as context
+                    pass
+                if llm_reason:
+                    # Keep deterministic reason first; append semantic note if it adds value.
+                    if llm_reason.lower() not in reason.lower():
+                        reason = reason + " Semantic note: " + llm_reason
+            else:
+                if llm_status in allowed:
+                    status = llm_status
+                if llm_reason:
+                    reason = llm_reason
+                if llm_matched:
+                    matched = llm_matched
+                if llm_missing:
+                    missing = llm_missing
+
+        # Final safety: if deterministic hard fail, force not_eligible.
+        if det["hard_fail"]:
+            status = "not_eligible"
+
+        return EligibilityMatch(
+            notice_id=notice.notice_id,
+            notice_name=notice.notice_name,
+            status=status,  # type: ignore[arg-type]
+            reason=reason,
+            matched_criteria=matched,
+            missing_or_warning_criteria=missing,
+        )
+
+    def evaluate_student_eligibility(
+        self,
+        notice: NoticeExtraction | list[NoticeExtraction],
+        profile: StudentProfile,
+    ) -> EligibilityMatch | list[EligibilityMatch]:
+        """Evaluate whether a student profile matches a notice's eligibility rules."""
+        # Support both single-notice (stub contract) and batch (spec) calls.
+        if isinstance(notice, list):
+            notices = notice
+            return_list = True
+        else:
+            notices = [notice]
+            return_list = False
+
+        if not notices:
+            return [] if return_list else EligibilityMatch(notice_name="", status="unknown", reason="No notice provided.")
+
+        deterministic = [self._deterministic_eligibility(n, profile) for n in notices]
+
+        # If all are hard fails or there are no extra conditions to reason about, we can skip LLM.
+        needs_llm = any((not d["hard_fail"]) and (d["status"] in {"maybe", "unknown"}) for d in deterministic)
+        # Also use LLM when there are extra conditions and no hard fail, to catch semantic traps.
+        if not needs_llm:
+            for n, d in zip(notices, deterministic):
+                extra = (n.eligibility.extra_conditions or []) if n.eligibility else []
+                if extra and not d["hard_fail"]:
+                    needs_llm = True
+                    break
+
+        llm_results: list[dict[str, Any]] | None = None
+        if needs_llm:
+            try:
+                llm_results = self._gemini_eligibility_audit(notices, profile, deterministic)
+            except GeminiConfigError:
+                raise
+            except Exception:
+                llm_results = None
+
+        results: list[EligibilityMatch] = []
+        for idx, (n, det) in enumerate(zip(notices, deterministic)):
+            llm = None
+            if llm_results and idx < len(llm_results) and isinstance(llm_results[idx], dict):
+                llm = llm_results[idx]
+            results.append(self._merge_eligibility_result(n, det, llm))
+
+        return results if return_list else results[0]
+
+
+    # ------------------------------------------------------------------
+    # Checklist generation
+    # ------------------------------------------------------------------
+    def _deterministic_eligibility_for_notice(self, notice: NoticeExtraction, profile: StudentProfile | None) -> EligibilityMatch | None:
+        if profile is None:
+            return None
+        det = self._deterministic_eligibility(notice, profile)
+        return self._merge_eligibility_result(notice, det, None)
+
+    def generate_action_checklist(
+        self,
+        notice: NoticeExtraction | list[NoticeExtraction],
+        profile: StudentProfile | None = None,
+    ) -> list[ChecklistItem]:
+        """Generate a personalized action checklist for a notice."""
+        if isinstance(notice, list):
+            notices = notice
+        else:
+            notices = [notice]
+
+        if not notices:
+            return []
+
+        # Eligibility-aware filtering: skip clearly not-eligible notices when profile is provided.
+        eligible_notices: list[NoticeExtraction] = []
+        skipped: list[str] = []
+        for n in notices:
+            if profile is None:
+                eligible_notices.append(n)
+                continue
+            det = self._deterministic_eligibility(n, profile)
+            if det["hard_fail"]:
+                skipped.append(n.notice_name)
+                continue
+            eligible_notices.append(n)
+
+        # If everything was skipped, return a single informative item.
+        if not eligible_notices:
+            return [
+                ChecklistItem(
+                    notice_name=skipped[0] if len(skipped) == 1 else "Multiple notices",
+                    task="No action required: you are not eligible for the provided notice(s) based on your profile.",
+                    priority="low",
+                    due_date=None,
+                    estimated_minutes=5,
+                    required_docs=[],
+                    completed=False,
+                )
+            ]
+
+        # Build a compact, structured payload for Gemini.
+        notice_payload = []
+        for n in eligible_notices:
+            notice_payload.append({
+                "notice_id": n.notice_id,
+                "notice_name": n.notice_name,
+                "title": n.title,
+                "category": n.category,
+                "urgency": n.urgency,
+                "deadlines": [d.model_dump(mode="json") for d in n.deadlines],
+                "required_documents": n.required_documents,
+                "penalties_and_warnings": n.penalties_and_warnings,
+                "eligibility": n.eligibility.model_dump(mode="json"),
+                "key_points": n.key_points,
+            })
+
+        cache_payload = {
+            "notices": notice_payload,
+            "profile": profile.model_dump(mode="json") if profile else None,
+            "skipped": skipped,
+        }
+
+        system_prompt = (
+            "You are an academic action-planning assistant. Create a concise, deduplicated, "
+            "priority-ordered checklist tailored to the student's profile.\n\n"
+            "Rules:\n"
+            "1) Do NOT create tasks for notices the student is clearly ineligible for (those are already filtered out).\n"
+            "2) Break complex requirements into concrete, verb-led micro-tasks (e.g., 'Collect signed bonafide certificate from admin office').\n"
+            "3) Assign realistic estimated_minutes (5-90). Include due_date (ISO YYYY-MM-DD) when a relevant deadline exists.\n"
+            "4) Attach exact required_docs for each task when relevant.\n"
+            "5) Deduplicate shared prep tasks (e.g., photocopies/ID card) across notices when possible; mention combined purpose in the task.\n"
+            "6) Sort by priority (critical, high, medium, low) then earliest due_date.\n"
+            "7) Keep tasks practical and specific. No generic fluff."
+        )
+        prompt = system_prompt + "\n\nINPUT JSON:\n" + json.dumps(cache_payload, ensure_ascii=False)
+
+        list_schema = {"type": "array", "items": ChecklistItem.model_json_schema()}
+        config = types.GenerateContentConfig(
+            response_mime_type="application/json",
+            response_schema=list_schema,
+            temperature=0.2,
+        )
+
+        try:
+            response = self._generate_with_retry(
+                operation="generate_action_checklist",
+                contents=prompt,
+                config=config,
+                cache_payload=cache_payload,
+            )
+            raw = self._response_text(response)
+            parsed = json.loads(raw)
+            items_raw: list[Any]
+            if isinstance(parsed, list):
+                items_raw = parsed
+            elif isinstance(parsed, dict):
+                items_raw = next((v for v in parsed.values() if isinstance(v, list)), [])
+            else:
+                items_raw = []
+
+            items: list[ChecklistItem] = []
+            seen: set[str] = set()
+            for idx, item in enumerate(items_raw):
+                if not isinstance(item, dict):
+                    continue
+                item.setdefault("notice_name", eligible_notices[0].notice_name if len(eligible_notices) == 1 else "Multiple notices")
+                # normalize priority
+                pr = str(item.get("priority") or "medium").lower()
+                if pr not in {"low", "medium", "high", "critical"}:
+                    pr = "medium"
+                item["priority"] = pr
+                # normalize due date
+                if item.get("due_date"):
+                    norm = self._normalize_iso_date(str(item["due_date"]))
+                    item["due_date"] = norm or str(item["due_date"]).strip() or None
+                # estimated minutes
+                em = item.get("estimated_minutes")
+                if em is not None:
+                    try:
+                        em = int(em)
+                        if em < 0:
+                            em = None
+                        elif em > 240:
+                            em = 240
+                    except Exception:
+                        em = None
+                    item["estimated_minutes"] = em
+                # required docs clean
+                docs = []
+                for d in (item.get("required_docs") or []):
+                    ds = str(d).strip()
+                    if ds:
+                        docs.append(ds)
+                item["required_docs"] = docs
+                task = str(item.get("task") or "").strip()
+                if not task:
+                    continue
+                dedupe_key = (task.lower(), str(item.get("due_date") or ""), str(item.get("notice_name") or "").lower())
+                if dedupe_key in seen:
+                    continue
+                seen.add(dedupe_key)
+                try:
+                    items.append(ChecklistItem.model_validate(item))
+                except ValidationError:
+                    continue
+
+            if items:
+                # Sort by priority then due date
+                prio_order = {"critical": 0, "high": 1, "medium": 2, "low": 3}
+                items.sort(key=lambda x: (prio_order.get(x.priority, 2), x.due_date or "9999-12-31", x.task.lower()))
+                return items
+            # fall through to deterministic fallback
+        except GeminiConfigError:
+            raise
+        except Exception:
+            # fall back to deterministic checklist
+            pass
+
+        return self._fallback_checklist(eligible_notices, profile)
+
+    def _fallback_checklist(self, notices: list[NoticeExtraction], profile: StudentProfile | None) -> list[ChecklistItem]:
+        items: list[ChecklistItem] = []
+        seen: set[str] = set()
+        for n in notices:
+            # Add deadline-driven tasks
+            for d in n.deadlines:
+                task = f"Complete '{d.title}' for {n.notice_name}"
+                if d.venue:
+                    task += f" (venue: {d.venue})"
+                key = task.lower()
+                if key in seen:
+                    continue
+                seen.add(key)
+                prio = d.urgency if d.urgency in {"low", "medium", "high", "critical"} else n.urgency
+                items.append(ChecklistItem(
+                    notice_id=n.notice_id,
+                    notice_name=n.notice_name,
+                    task=task,
+                    priority=prio,  # type: ignore[arg-type]
+                    due_date=d.due_date,
+                    estimated_minutes=30,
+                    required_docs=list(n.required_documents),
+                    completed=False,
+                ))
+            # Add required-doc tasks
+            if n.required_documents:
+                task = f"Gather required documents for {n.notice_name}: {', '.join(n.required_documents[:5])}"
+                key = task.lower()
+                if key not in seen:
+                    seen.add(key)
+                    due = n.deadlines[0].due_date if n.deadlines else None
+                    items.append(ChecklistItem(
+                        notice_id=n.notice_id,
+                        notice_name=n.notice_name,
+                        task=task,
+                        priority=n.urgency if n.urgency in {"low", "medium", "high", "critical"} else "medium",
+                        due_date=due,
+                        estimated_minutes=20,
+                        required_docs=list(n.required_documents),
+                        completed=False,
+                    ))
+            # If no deadlines/docs, add a review task
+            if not n.deadlines and not n.required_documents:
+                task = f"Review notice '{n.title or n.notice_name}' and note any action required"
+                key = task.lower()
+                if key not in seen:
+                    seen.add(key)
+                    items.append(ChecklistItem(
+                        notice_id=n.notice_id,
+                        notice_name=n.notice_name,
+                        task=task,
+                        priority=n.urgency if n.urgency in {"low", "medium", "high", "critical"} else "medium",
+                        due_date=None,
+                        estimated_minutes=10,
+                        required_docs=[],
+                        completed=False,
+                    ))
+        prio_order = {"critical": 0, "high": 1, "medium": 2, "low": 3}
+        items.sort(key=lambda x: (prio_order.get(x.priority, 2), x.due_date or "9999-12-31"))
+        return items
+
+    # ------------------------------------------------------------------
     # Health check
     # ------------------------------------------------------------------
     def health_check(self) -> dict[str, str]:
