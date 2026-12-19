@@ -788,30 +788,32 @@ def _deterministic_diff(notice_a: NoticeExtraction, notice_b: NoticeExtraction) 
     changed: list[str] = []
     removed: list[str] = []
     matched_b: set[int] = set()
+    matched_a: set[int] = set()
 
-    for a in a_points:
-        match, score = _best_match(a, b_points)
-        if match is None or score < 0.45:
-            removed.append(f"Only in {notice_a.notice_name}: {a}")
+    # Greedy best-match pass: pair similar points (prefer highest similarity).
+    pairs: list[tuple[float, int, int]] = []
+    for ai, a in enumerate(a_points):
+        for bi, b in enumerate(b_points):
+            score = _similarity(a, b)
+            if score >= 0.45:
+                pairs.append((score, ai, bi))
+    pairs.sort(reverse=True)
+    for score, ai, bi in pairs:
+        if ai in matched_a or bi in matched_b:
             continue
-        b_idx = b_points.index(match)
-        matched_b.add(b_idx)
+        matched_a.add(ai)
+        matched_b.add(bi)
         if score >= 0.93:
             continue  # essentially same
-        # Changed: similar topic but different detail
-        changed.append(f"Changed: '{a}' -> '{match}'")
+        changed.append(f"Changed: '{a_points[ai]}' -> '{b_points[bi]}'")
 
-    for i, b in enumerate(b_points):
-        if i in matched_b:
-            continue
-        # check if it was near-match already handled
-        match, score = _best_match(b, a_points)
-        if match is not None and score >= 0.45:
-            # likely already captured as changed/removed; avoid duplicate noise
-            if score < 0.93 and not any(match in c and b in c for c in changed):
-                changed.append(f"Changed: '{match}' -> '{b}'")
-            continue
-        added.append(f"Only in {notice_b.notice_name}: {b}")
+    for ai, a in enumerate(a_points):
+        if ai not in matched_a:
+            removed.append(f"Only in {notice_a.notice_name}: {a}")
+
+    for bi, b in enumerate(b_points):
+        if bi not in matched_b:
+            added.append(f"Only in {notice_b.notice_name}: {b}")
 
     # Explicit date/rule/amount change highlights
     a_dates = {(d.title, d.due_date, d.due_time or "", d.venue or "") for d in notice_a.deadlines}
@@ -965,5 +967,6 @@ def compare_two_notices(
         return base
     except Exception:
         return base
+
 
 

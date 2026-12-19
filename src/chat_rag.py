@@ -670,9 +670,9 @@ def verify_and_ground_citations(response: ChatResponse, source_pages: list[PageC
         seen.add(dedupe_key)
         verified.append(Citation(notice_name=page.notice_name, page_number=page.page_number, quote=final_quote))
 
-    # If the model returned no citations but the answer is factual and we have sources,
-    # attempt to attach the single best supporting citation.
-    if not verified and source_pages and _looks_factual(response.answer):
+    # If the model returned no citations at all (not hallucinated ones) but the answer is factual
+    # and we have sources, attempt to attach the single best supporting citation.
+    if not verified and not (response.citations or []) and source_pages and _looks_factual(response.answer):
         best_page = source_pages[0]
         best_sent = _best_matching_sentence(response.answer, best_page.text) or (
             _sentence_split(best_page.text)[0] if _sentence_split(best_page.text) else _normalize(best_page.text)[:200]
@@ -944,4 +944,5 @@ def answer_grounded_question(
     response = response.model_copy(update={"notices_checked": checked})
 
     return response
+
 
