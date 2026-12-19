@@ -1174,6 +1174,150 @@ class GeminiService:
         return items
 
     # ------------------------------------------------------------------
+    # WhatsApp digest
+    # ------------------------------------------------------------------
+    def generate_whatsapp_digest(
+        self,
+        notices: list[NoticeExtraction],
+        conflicts: list[ConflictAlert] | None = None,
+        *,
+        checklist: list[ChecklistItem] | None = None,
+        tone: str = "cr_pro",
+    ) -> str:
+        """Generate a short WhatsApp-friendly digest for notices."""
+        notices = notices or []
+        conflicts = conflicts or []
+        checklist = checklist or []
+
+        tone_norm = (tone or "cr_pro").strip().lower()
+        if tone_norm not in {"cr_pro", "formal", "casual"}:
+            tone_norm = "cr_pro"
+
+        if not notices and not conflicts:
+            return "*ArikkAI Notice Digest*\nNo notices available to summarize."
+
+        # Build compact payload
+        notice_payload = []
+        for n in notices:
+            notice_payload.append({
+                "notice_name": n.notice_name,
+                "title": n.title,
+                "category": n.category,
+                "urgency": n.urgency,
+                "executive_summary": n.executive_summary,
+                "deadlines": [d.model_dump(mode="json") for d in n.deadlines],
+                "required_documents": n.required_documents,
+                "penalties_and_warnings": n.penalties_and_warnings,
+                "key_points": n.key_points[:5],
+            })
+        conflict_payload = [c.model_dump(mode="json") for c in conflicts]
+        checklist_payload = [c.model_dump(mode="json") for c in checklist[:10]]
+
+        cache_payload = {
+            "notices": notice_payload,
+            "conflicts": conflict_payload,
+            "checklist": checklist_payload,
+            "tone": tone_norm,
+        }
+
+        tone_instruction = {
+            "cr_pro": "Tone: crisp CR/class-rep broadcast, professional but direct.",
+            "formal": "Tone: formal college notice summary.",
+            "casual": "Tone: friendly but clear student group message.",
+        }[tone_norm]
+
+        system_prompt = (
+            "You draft a WhatsApp-ready class group message summarizing college notices. "
+            "Use native WhatsApp formatting only (*bold*, _italic_, bullet points with - or •). "
+            "Do NOT use Markdown headers (#), tables, or code fences.\n\n"
+            f"{tone_instruction}\n\n"
+            "Structure (keep it punchy, readable in under 15 seconds):\n"
+            "1) *Header* with number of notices analyzed.\n"
+            "2) *RED-ALERT CONFLICTS* (if any) - list clashes/contradictions first with clear action.\n"
+            "3) *KEY DEADLINES* - chronological, include date/time/venue/late-fee warning when present.\n"
+            "4) *DOCUMENTS TO KEEP READY* - deduplicated master list.\n"
+            "5) *HIDDEN FINE PRINT* - 1-2 sneaky rules students usually miss (penalties/OD/condonation/device bans etc.).\n"
+            "End with a short 'Source: ArikkAI' line. Keep total message compact."
+        )
+        prompt = system_prompt + "\n\nINPUT JSON:\n" + json.dumps(cache_payload, ensure_ascii=False)
+
+        config = types.GenerateContentConfig(
+            response_mime_type="text/plain",
+            temperature=0.4,
+        )
+
+        try:
+            response = self._generate_with_retry(
+                operation="generate_whatsapp_digest",
+                contents=prompt,
+                config=config,
+                cache_payload=cache_payload,
+            )
+            text = self._response_text(response).strip()
+            # Sanitize: remove markdown fences if model added them
+            text = re.sub(r"^```[a-zA-Z]*\s*", "", text)
+            text = re.sub(r"\s*```$", "", text)
+            return text.strip()
+        except GeminiConfigError:
+            raise
+        except (GeminiRateLimitError, GeminiAPIError):
+            # Graceful fallback digest so UI can still show something useful.
+            return self._fallback_whatsapp_digest(notices, conflicts, checklist)
+
+    @staticmethod
+    def _fallback_whatsapp_digest(
+        notices: list[NoticeExtraction],
+        conflicts: list[ConflictAlert],
+        checklist: list[ChecklistItem],
+    ) -> str:
+        lines: list[str] = [f"*ArikkAI Notice Digest* ({len(notices)} notice{'s' if len(notices) != 1 else ''})", ""]
+        if conflicts:
+            lines.append("*RED-ALERT CONFLICTS*")
+            for c in conflicts[:5]:
+                lines.append(f"- *{c.title}*: {c.description}")
+            lines.append("")
+        # Deadlines
+        deadlines: list[tuple[str, str, str, str]] = []
+        for n in notices:
+            for d in n.deadlines:
+                when = d.due_date + (f" {d.due_time}" if d.due_time else "")
+                extra = f" @ {d.venue}" if d.venue else ""
+                note = f" ({d.penalty_or_note})" if d.penalty_or_note else ""
+                deadlines.append((d.due_date or "9999-12-31", n.notice_name, d.title, f"{when}{extra}{note}"))
+        deadlines.sort(key=lambda x: x[0])
+        if deadlines:
+            lines.append("*KEY DEADLINES*")
+            for _, nname, title, detail in deadlines[:8]:
+                lines.append(f"- {title} ({nname}): {detail}")
+            lines.append("")
+        # Docs
+        docs: list[str] = []
+        seen: set[str] = set()
+        for n in notices:
+            for doc in n.required_documents:
+                k = doc.lower().strip()
+                if k and k not in seen:
+                    seen.add(k)
+                    docs.append(doc)
+        if docs:
+            lines.append("*DOCUMENTS TO KEEP READY*")
+            for doc in docs[:10]:
+                lines.append(f"- {doc}")
+            lines.append("")
+        # Fine print
+        warnings: list[str] = []
+        for n in notices:
+            for w in n.penalties_and_warnings[:2]:
+                warnings.append(w)
+        if warnings:
+            lines.append("*HIDDEN FINE PRINT*")
+            for w in warnings[:3]:
+                lines.append(f"- {w}")
+            lines.append("")
+        lines.append("_Source: ArikkAI_")
+        return "\n".join(lines).strip()
+
+    # ------------------------------------------------------------------
     # Health check
     # ------------------------------------------------------------------
     def health_check(self) -> dict[str, str]:
