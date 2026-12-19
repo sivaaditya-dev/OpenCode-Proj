@@ -65,7 +65,7 @@ class DatabaseManager:
     def _transaction(self) -> Iterator[sqlite3.Connection]:
         conn = self._connect()
         try:
-            conn.execute("BEGIN;")
+            conn.execute("BEGIN IMMEDIATE;")
             yield conn
             conn.execute("COMMIT;")
         except Exception:
@@ -79,7 +79,8 @@ class DatabaseManager:
 
     def init_db(self) -> None:
         """Create required tables if they do not exist."""
-        with self._transaction() as conn:
+        conn = self._connect()
+        try:
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS notices (
@@ -213,6 +214,8 @@ class DatabaseManager:
                 CREATE INDEX IF NOT EXISTS idx_notices_hash ON notices(file_hash);
                 """
             )
+        finally:
+            conn.close()
 
     def notice_exists_by_hash(self, file_hash: str) -> bool:
         """Return True if a notice with the given file hash already exists."""
