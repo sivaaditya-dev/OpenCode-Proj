@@ -316,6 +316,285 @@ class GeminiService:
         raise GeminiAPIError("Gemini returned an empty response.")
 
     # ------------------------------------------------------------------
+    # Notice extraction
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _build_page_tagged_content(parsed: ParsedNotice) -> str:
+        parts: list[str] = [f"NOTICE NAME: {parsed.notice_name}"]
+        for page in parsed.pages:
+            text = (page.text or "").strip()
+            parts.append(f"--- PAGE {page.page_number} ---\n{text}\n--- END PAGE {page.page_number} ---")
+        return "\n\n".join(parts)
+
+    @staticmethod
+    def _normalize_iso_date(value: str | None) -> str | None:
+        if value is None:
+            return None
+        raw = str(value).strip()
+        if not raw:
+            return None
+        # Already ISO date or datetime
+        m = re.match(r"^(\d{4})-(\d{2})-(\d{2})(?:[T\s].*)?$", raw)
+        if m:
+            y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+            if 1 <= mo <= 12 and 1 <= d <= 31:
+                return f"{y:04d}-{mo:02d}-{d:02d}"
+        # Common dd/mm/yyyy or dd-mm-yyyy or dd.mm.yyyy
+        m = re.match(r"^(\d{1,2})[\/\-.](\d{1,2})[\/\-.](\d{4})$", raw)
+        if m:
+            d, mo, y = int(m.group(1)), int(m.group(2)), int(m.group(3))
+            if 1 <= mo <= 12 and 1 <= d <= 31:
+                return f"{y:04d}-{mo:02d}-{d:02d}"
+        # If it looks like it contains a year but is not parseable, keep original? No - spec says normalize to ISO or null if malformed.
+        # Try a few common textual formats via datetime.
+        for fmt in ("%d %b %Y", "%d %B %Y", "%b %d %Y", "%B %d %Y", "%d %b, %Y", "%B %d, %Y", "%d-%b-%Y", "%Y/%m/%d"):
+            try:
+                from datetime import datetime
+
+                dt = datetime.strptime(raw, fmt)
+                return dt.strftime("%Y-%m-%d")
+            except Exception:
+                continue
+        # If clearly not a date, return None; otherwise keep raw only if it at least looks ISO-ish.
+        if re.search(r"\d{4}", raw) and re.search(r"\d{1,2}", raw):
+            return None
+        return None
+
+    def _sanitize_extraction(self, extraction: NoticeExtraction, parsed: ParsedNotice) -> NoticeExtraction:
+        data = extraction.model_dump()
+
+        data["notice_id"] = parsed.notice_id
+        data["notice_name"] = parsed.notice_name or data.get("notice_name") or ""
+
+        # Normalize urgency
+        allowed_urgency = {"low", "medium", "high", "critical"}
+        if str(data.get("urgency", "")).lower() not in allowed_urgency:
+            data["urgency"] = "medium"
+        else:
+            data["urgency"] = str(data["urgency"]).lower()
+
+        # Deduplicate required documents (case-insensitive, preserve order)
+        seen_docs: set[str] = set()
+        clean_docs: list[str] = []
+        for doc in data.get("required_documents") or []:
+            doc_str = str(doc).strip()
+            if not doc_str:
+                continue
+            key = re.sub(r"\s+", " ", doc_str).strip().lower()
+            if key not in seen_docs:
+                seen_docs.add(key)
+                clean_docs.append(re.sub(r"\s+", " ", doc_str).strip())
+        data["required_documents"] = clean_docs
+
+        # Sanitize deadlines
+        clean_deadlines: list[dict[str, Any]] = []
+        for item in data.get("deadlines") or []:
+            if not isinstance(item, dict):
+                continue
+            item["notice_id"] = parsed.notice_id
+            item["notice_name"] = parsed.notice_name
+            due = self._normalize_iso_date(item.get("due_date"))
+            if due is None:
+                # Keep original only if it's non-empty text that couldn't be normalized; spec says coerce or null safely.
+                # We'll keep a safe placeholder? Better to null it would break required field; due_date is required.
+                # So keep the original stripped value if present, else skip the item.
+                original = str(item.get("due_date") or "").strip()
+                if not original:
+                    continue
+                # try to extract an ISO-like date from within
+                embedded = re.search(r"(\d{4}-\d{2}-\d{2})", original)
+                if embedded:
+                    item["due_date"] = embedded.group(1)
+                else:
+                    # can't normalize confidently; keep original to avoid data loss
+                    item["due_date"] = original
+            else:
+                item["due_date"] = due
+
+            # Normalize deadline urgency
+            u = str(item.get("urgency", "medium")).lower()
+            item["urgency"] = u if u in allowed_urgency else "medium"
+
+            # Page number sanity
+            pn = item.get("page_number")
+            if isinstance(pn, int) and pn < 1:
+                item["page_number"] = None
+            if isinstance(pn, int) and parsed.page_count and pn > parsed.page_count:
+                item["page_number"] = parsed.page_count
+
+            # Clean strings
+            item["title"] = str(item.get("title") or "Deadline").strip() or "Deadline"
+            for k in ("due_time", "venue", "penalty_or_note"):
+                if item.get(k) is not None:
+                    item[k] = str(item[k]).strip() or None
+            clean_deadlines.append(item)
+        data["deadlines"] = clean_deadlines
+
+        # Ensure eligibility is a dict
+        elig = data.get("eligibility") or {}
+        if not isinstance(elig, dict):
+            elig = {}
+        # Normalize residency filter
+        rf = elig.get("residency_filter")
+        if rf is not None:
+            rf_str = str(rf).strip()
+            elig["residency_filter"] = rf_str or None
+        # Normalize years to ints
+        years: list[int] = []
+        for y in (elig.get("years") or []):
+            try:
+                yi = int(y)
+                if 1 <= yi <= 10:
+                    years.append(yi)
+            except Exception:
+                continue
+        elig["years"] = sorted(set(years))
+        # Normalize departments
+        depts: list[str] = []
+        seen_depts: set[str] = set()
+        for d in (elig.get("departments") or []):
+            ds = str(d).strip()
+            if not ds:
+                continue
+            k = ds.lower()
+            if k not in seen_depts:
+                seen_depts.add(k)
+                depts.append(ds)
+        elig["departments"] = depts
+        # min_cgpa
+        cg = elig.get("min_cgpa")
+        if cg is not None:
+            try:
+                cg = float(cg)
+                if cg < 0 or cg > 10:
+                    cg = None
+            except Exception:
+                cg = None
+            elig["min_cgpa"] = cg
+        # extra conditions
+        extra: list[str] = []
+        for c in (elig.get("extra_conditions") or []):
+            cs = str(c).strip()
+            if cs:
+                extra.append(cs)
+        elig["extra_conditions"] = extra
+        elig["summary"] = str(elig.get("summary") or "").strip()
+        data["eligibility"] = elig
+
+        # Clean list-of-strings fields
+        for field in ("key_points", "penalties_and_warnings", "contact_info"):
+            cleaned: list[str] = []
+            for v in (data.get(field) or []):
+                vs = str(v).strip()
+                if vs:
+                    cleaned.append(vs)
+            # dedupe preserving order
+            seen: set[str] = set()
+            deduped: list[str] = []
+            for v in cleaned:
+                k = v.lower()
+                if k not in seen:
+                    seen.add(k)
+                    deduped.append(v)
+            data[field] = deduped
+
+        data["title"] = str(data.get("title") or parsed.notice_name).strip() or parsed.notice_name
+        data["category"] = str(data.get("category") or "general").strip() or "general"
+        data["executive_summary"] = str(data.get("executive_summary") or "").strip()
+
+        try:
+            return NoticeExtraction.model_validate(data)
+        except ValidationError:
+            # Last-resort safe extraction
+            return NoticeExtraction(
+                notice_id=parsed.notice_id,
+                notice_name=parsed.notice_name,
+                title=data.get("title") or parsed.notice_name,
+                category=data.get("category") or "general",
+                urgency=data.get("urgency") if data.get("urgency") in allowed_urgency else "medium",
+                executive_summary=data.get("executive_summary") or "",
+                key_points=[str(x) for x in (data.get("key_points") or []) if str(x).strip()],
+                deadlines=[],
+                eligibility=EligibilityRule(),
+                required_documents=[str(x) for x in (data.get("required_documents") or []) if str(x).strip()],
+                penalties_and_warnings=[str(x) for x in (data.get("penalties_and_warnings") or []) if str(x).strip()],
+                contact_info=[str(x) for x in (data.get("contact_info") or []) if str(x).strip()],
+            )
+
+    def extract_notice_details(self, parsed_notice: ParsedNotice) -> NoticeExtraction:
+        """Extract structured notice details from parsed PDF content."""
+        page_content = self._build_page_tagged_content(parsed_notice)
+        system_prompt = (
+            "You are a Forensic Academic Auditor for an Indian college. "
+            "Extract structured notice details from the page-tagged notice content. "
+            "Return ONLY data that matches the provided schema.\n\n"
+            "Rules:\n"
+            "1) Normalize every date to strict ISO YYYY-MM-DD when a concrete date is present. "
+            "If a date is relative/unclear, do not invent it; leave it null/omit where allowed.\n"
+            "2) Tag every deadline with the exact 1-indexed page_number where it appears.\n"
+            "3) Hunt for hidden fine-print traps on later pages: late fees, daily fines, condonation rules, "
+            "attendance cutoffs, banned devices, On-Duty (OD) restrictions. Capture them in "
+            "penalties_and_warnings and in deadline penalty_or_note when relevant.\n"
+            "4) Atomize required_documents into clean separate items (split combined items).\n"
+            "5) Extract structured eligibility (departments, years, min_cgpa, residency_filter, extra_conditions) "
+            "including mutual-exclusivity traps like 'ineligible if availing another waiver/scholarship'.\n"
+            "6) Assign urgency accurately: Critical for mandatory exams/heavy penalties/imminent hard cutoffs, "
+            "High for important near-term actions, Medium for routine, Low for informational.\n"
+            "7) Be precise and factual. Do not hallucinate missing details."
+        )
+
+        prompt = (
+            f"{system_prompt}\n\n"
+            f"NOTICE (page-tagged):\n{page_content}\n\n"
+            "Produce the structured extraction JSON."
+        )
+
+        cache_payload = {
+            "notice_name": parsed_notice.notice_name,
+            "file_hash": parsed_notice.file_hash,
+            "page_count": parsed_notice.page_count,
+            "pages": [
+                {"page_number": p.page_number, "text": p.text, "char_count": p.char_count}
+                for p in parsed_notice.pages
+            ],
+        }
+
+        config = types.GenerateContentConfig(
+            response_mime_type="application/json",
+            response_schema=NoticeExtraction,
+            temperature=0.1,
+        )
+
+        response = self._generate_with_retry(
+            operation="extract_notice_details",
+            contents=prompt,
+            config=config,
+            cache_payload=cache_payload,
+        )
+
+        raw = self._response_text(response)
+        try:
+            parsed_json = json.loads(raw)
+        except Exception as exc:
+            raise GeminiAPIError(f"Gemini returned invalid JSON for extraction: {exc}") from exc
+
+        try:
+            extraction = NoticeExtraction.model_validate(parsed_json)
+        except ValidationError as exc:
+            # Attempt a lenient repair for common shape issues
+            if isinstance(parsed_json, dict):
+                parsed_json.setdefault("notice_name", parsed_notice.notice_name)
+                parsed_json.setdefault("title", parsed_notice.notice_name)
+                try:
+                    extraction = NoticeExtraction.model_validate(parsed_json)
+                except ValidationError:
+                    raise GeminiAPIError(f"Gemini extraction did not match schema: {exc}") from exc
+            else:
+                raise GeminiAPIError(f"Gemini extraction did not match schema: {exc}") from exc
+
+        return self._sanitize_extraction(extraction, parsed_notice)
+
+    # ------------------------------------------------------------------
     # Health check
     # ------------------------------------------------------------------
     def health_check(self) -> dict[str, str]:
