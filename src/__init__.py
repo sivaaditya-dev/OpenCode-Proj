@@ -1,0 +1,1 @@
+"""ArikkAI application package.""" 
